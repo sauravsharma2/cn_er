@@ -148,4 +148,3 @@ def apply_ownership(sheets: dict, names=("Unique_Matches", "Multiple_Matches", "
                 log.info("[6] %s ownership: direct=%s | %s", n, f"{df['LinkType'].notna().sum():,}",
                          " | ".join(f"{k}={v:,}" for k, v in df["OwnershipLink"].value_counts().items()))
     return sheets
-                        
