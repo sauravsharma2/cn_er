@@ -1,8 +1,10 @@
-"""Exact native-name matching of the entries against the CN pool, batch by batch.
+"""Matching of the entries against the CN pool, batch by batch.
 
-For each pool batch: decode the native name, build the match key, keep the rows
-whose key equals an entry key. Everything else in the batch is discarded, so
-memory stays flat however large the pool is.
+One scan of the pool does both passes:
+    exact : pool key == entry key                         -> score 100, char_difference 0
+    fuzzy : Chinese keys only, same length, 1-2 different characters (see fuzzy.py)
+Fuzzy pairs are kept only for entries with no exact match. Everything else in a
+batch is discarded, so memory stays flat however large the pool is.
 """
 import logging
 import time
@@ -11,19 +13,20 @@ from pathlib import Path
 import pandas as pd
 
 from src.code.encoding_fix import decode_bytes
-from src.code.get_cases import _fix_encoding, _rename, TEXT_COLS
-from src.code.match_key import display_name, match_key
+from src.code.fuzzy import FuzzyIndex, score
+from src.code.get_cases import _fix_encoding, _rename, clean_columns
+from src.code.match_key import display_name, make_key
 from src.db_connexion.data_extraction import connect_db, fetch, load_query
 from utils import config
 
 log = logging.getLogger(__name__)
 
-PAIR_COLS = ["OriginalId", "MatchedId"]
+PAIR_COLS = ["OriginalId", "MatchedId", "score", "char_difference"]
 
 
 # ---------------------------------------------------------------- pool batches
 def _sql_batches(batch_size: int):
-    """Yield (batch_no, last_id_before, [(id, native_bytes), ...]) from SQL Server."""
+    """Yield (batch_no, [(id, native_bytes), ...]) from SQL Server."""
     sql = load_query(config.POOL_BATCH_QUERY)
     conn = connect_db()
     try:
@@ -38,7 +41,7 @@ def _sql_batches(batch_size: int):
                      batch_no, f"{len(rows):,}", last_id, time.perf_counter() - t)
             if not rows:
                 break
-            yield batch_no, last_id, [(r[0], r[1]) for r in rows]
+            yield batch_no, [(r[0], r[1]) for r in rows]
             last_id = str(rows[-1][0])
             if len(rows) < batch_size:
                 break
@@ -46,42 +49,55 @@ def _sql_batches(batch_size: int):
         conn.close()
 
 
-def _file_batches(path: str, batch_size: int):
-    """Same as _sql_batches but from a CSV/Excel file (offline tests)."""
+def _read_file(path: str) -> pd.DataFrame:
     p = Path(path)
     df = (pd.read_excel(p, dtype=str) if p.suffix.lower() in (".xlsx", ".xls")
           else pd.read_csv(p, dtype=str, encoding="utf-8-sig"))
     df = df.rename(columns=lambda c: str(c).strip().lower().replace(" ", "_"))
     if "nativename" in df.columns and "native_name" not in df.columns:
         df = df.rename(columns={"nativename": "native_name"})
+    return df
+
+
+def _file_batches(path: str, batch_size: int):
+    """Same as _sql_batches but from a CSV/Excel file (offline tests)."""
+    df = _read_file(path)
     rows = list(zip(df["id"], df["native_name"]))
     for i in range(0, len(rows), batch_size):
         chunk = rows[i:i + batch_size]
         log.info("[3] Pool batch %d read from file: %s rows", i // batch_size + 1, f"{len(chunk):,}")
-        yield i // batch_size + 1, (rows[i - 1][0] if i else ""), chunk
+        yield i // batch_size + 1, chunk
 
 
 # ---------------------------------------------------------------- matching
 def match_against_pool(entries: pd.DataFrame, pool_file: str | None = None) -> tuple:
     """
-    entries must carry columns id and _key.
+    entries must carry columns id, _key and _kind.
 
     Returns (pairs, pool_ids):
-        pairs    DataFrame OriginalId / MatchedId, after the ex-id dedupe
+        pairs    DataFrame OriginalId / MatchedId / score / char_difference,
+                 exact + fuzzy, after the ex-id dedupe
         pool_ids sorted list of matched pool ids
     """
-    key_to_ids = (entries.dropna(subset=["_key"])
-                  .groupby("_key")["id"].apply(list).to_dict())
-    log.info("[3] Matching %s distinct entry keys against the pool",
-             f"{len(key_to_ids):,}")
+    keyed = entries.dropna(subset=["_key"])
+    key_to_ids = keyed.groupby("_key")["id"].apply(list).to_dict()
+    chinese_keys = keyed.loc[keyed["_kind"] == "chinese", "_key"].unique()
+
+    t = time.perf_counter()
+    fuzzy = FuzzyIndex(chinese_keys,
+                       min_len=getattr(config, "FUZZY_MIN_LEN", 4),
+                       long_len=getattr(config, "FUZZY_LONG_LEN", 6))
+    log.info("[3] Exact index: %s keys | fuzzy index: %s Chinese keys, %s signatures (%.1fs)",
+             f"{len(key_to_ids):,}", f"{len(fuzzy):,}", f"{len(fuzzy.index):,}",
+             time.perf_counter() - t)
 
     batch_size = getattr(config, "POOL_BATCH_SIZE", 2_500_000)
     batches = _file_batches(pool_file, batch_size) if pool_file else _sql_batches(batch_size)
 
-    pairs, total_rows, t_all = [], 0, time.perf_counter()
-    for batch_no, _last_id, rows in batches:
+    exact, fuzz, total_rows, t_all = [], [], 0, time.perf_counter()
+    for batch_no, rows in batches:
         t = time.perf_counter()
-        found = 0
+        n_exact = n_fuzzy = 0
         for pid, raw in rows:
             if pid is None:
                 continue
@@ -89,23 +105,42 @@ def match_against_pool(entries: pd.DataFrame, pool_file: str | None = None) -> t
             if pid[3:4] == "*":                 # never a direct entry on the pool side
                 continue
             native, _flag = decode_bytes(raw)
-            key = match_key(display_name(native))
+            key, kind = make_key(display_name(native))
             if key is None:
                 continue
             for oid in key_to_ids.get(key, ()):
                 if oid != pid:
-                    pairs.append((oid, pid))
-                    found += 1
+                    exact.append((oid, pid, 100.0, 0))
+                    n_exact += 1
+            if kind == "chinese" and len(key) in fuzzy.lengths:
+                for other, diff in fuzzy.lookup(key):
+                    sc = score(len(key), diff)
+                    for oid in key_to_ids[other]:
+                        if oid != pid:
+                            fuzz.append((oid, pid, sc, diff))
+                            n_fuzzy += 1
         total_rows += len(rows)
-        log.info("[3] Pool batch %d matched: %s rows -> %s pairs | running total %s pairs, "
-                 "%s pool rows (%.1fs)", batch_no, f"{len(rows):,}", f"{found:,}",
-                 f"{len(pairs):,}", f"{total_rows:,}", time.perf_counter() - t)
+        log.info("[3] Pool batch %d: %s rows -> exact %s, fuzzy %s | running total exact %s, "
+                 "fuzzy %s, %s pool rows (%.1fs)", batch_no, f"{len(rows):,}", f"{n_exact:,}",
+                 f"{n_fuzzy:,}", f"{len(exact):,}", f"{len(fuzz):,}", f"{total_rows:,}",
+                 time.perf_counter() - t)
 
-    log.info("[3] Pool scan done: %s rows, %s raw pairs in %.1f min",
-             f"{total_rows:,}", f"{len(pairs):,}", (time.perf_counter() - t_all) / 60)
+    log.info("[3] Pool scan done: %s rows in %.1f min", f"{total_rows:,}",
+             (time.perf_counter() - t_all) / 60)
 
-    df = pd.DataFrame(pairs, columns=PAIR_COLS).drop_duplicates()
-    df = dedupe_ex_ids(df)
+    ex = pd.DataFrame(exact, columns=PAIR_COLS).drop_duplicates(subset=["OriginalId", "MatchedId"])
+    fz = pd.DataFrame(fuzz, columns=PAIR_COLS)
+    # fuzzy only for entries without any exact match; keep the closest per pair
+    has_exact = set(ex["OriginalId"])
+    before = len(fz)
+    fz = fz[~fz["OriginalId"].isin(has_exact)]
+    fz = (fz.sort_values(["OriginalId", "MatchedId", "char_difference"], kind="stable")
+            .drop_duplicates(subset=["OriginalId", "MatchedId"]))
+    log.info("[4] Fuzzy pairs: %s found, %s dropped (entry already has an exact match), %s kept "
+             "for %s entries", f"{before:,}", f"{before - len(fz):,}", f"{len(fz):,}",
+             f"{fz['OriginalId'].nunique():,}")
+
+    df = dedupe_ex_ids(pd.concat([ex, fz], ignore_index=True))
     return df, sorted(df["MatchedId"].unique().tolist())
 
 
@@ -115,31 +150,25 @@ def dedupe_ex_ids(pairs: pd.DataFrame) -> pd.DataFrame:
     An ex-id ('!') with no current counterpart is kept.
     """
     if pairs.empty:
-        return pairs
+        return pairs.reset_index(drop=True)
     work = pairs.copy()
     work["_base"] = work["MatchedId"].str.rstrip("!")
     work["_is_ex"] = work["MatchedId"].str.endswith("!")
     before = len(work)
-    work = (work.sort_values(["OriginalId", "_base", "_is_ex"], kind="stable")
+    work = (work.sort_values(["OriginalId", "_base", "_is_ex", "char_difference"], kind="stable")
                 .drop_duplicates(subset=["OriginalId", "_base"], keep="first"))
     log.info("[4] Ex-id dedupe: %s pairs -> %s (%s ex-ids dropped)",
              f"{before:,}", f"{len(work):,}", f"{before - len(work):,}")
-    return work[PAIR_COLS].sort_values(PAIR_COLS).reset_index(drop=True)
+    return work[PAIR_COLS].sort_values(["OriginalId", "MatchedId"]).reset_index(drop=True)
 
 
 # ---------------------------------------------------------------- matched pool rows
 def load_pool_rows(ids: list, pool_file: str | None = None) -> pd.DataFrame:
-    """Full rows (id, name, native_name, address, pccity, postcode) for the matched pool ids."""
+    """Full rows (id, name, native_name, nrlinks) for the matched pool ids."""
     if not ids:
-        return pd.DataFrame(columns=["id", "name", "native_name", "address", "pccity",
-                                     "postcode", "encoding_flag"])
+        return pd.DataFrame(columns=["id", "name", "native_name", "nrlinks", "encoding_flag"])
     if pool_file:
-        p = Path(pool_file)
-        df = (pd.read_excel(p, dtype=str) if p.suffix.lower() in (".xlsx", ".xls")
-              else pd.read_csv(p, dtype=str, encoding="utf-8-sig"))
-        df = df.rename(columns=lambda c: str(c).strip().lower().replace(" ", "_"))
-        if "nativename" in df.columns and "native_name" not in df.columns:
-            df = df.rename(columns={"nativename": "native_name"})
+        df = _read_file(pool_file)
         df = df[df["id"].isin(set(ids))]
         from_sql = False
     else:
@@ -147,9 +176,25 @@ def load_pool_rows(ids: list, pool_file: str | None = None) -> pd.DataFrame:
         df = fetch(config.POOL_BY_IDS_QUERY, ids=ids)
         from_sql = True
 
-    df = _rename(df)
-    df = _fix_encoding(df, from_sql)
-    for c in ["id", "name", "postcode"] + TEXT_COLS:
-        df[c] = df[c].astype("string").str.strip().replace({"": pd.NA})
+    df = clean_columns(_fix_encoding(_rename(df), from_sql))
     log.info("[5] Matched pool rows loaded: %s", f"{len(df):,}")
     return df.drop_duplicates(subset=["id"]).reset_index(drop=True)
+
+
+# ---------------------------------------------------------------- original vs original
+def match_originals(entries: pd.DataFrame, exclude: set) -> pd.DataFrame:
+    """Entries not in `exclude` (the Unique + Multiple OriginalIds) matched among
+    themselves on the exact key. One row per pair (id < matched id)."""
+    pool = entries[~entries["id"].isin(exclude)].dropna(subset=["_key"])
+    rows = []
+    for _key, ids in pool.groupby("_key")["id"]:
+        ids = sorted(set(ids))
+        for i, a in enumerate(ids):
+            for b in ids[i + 1:]:
+                rows.append((a, b, 100.0, 0))
+    out = pd.DataFrame(rows, columns=PAIR_COLS)
+    log.info("[4] Original vs Original: %s entries checked -> %s pairs (%s ids)",
+             f"{len(pool):,}", f"{len(out):,}",
+             f"{len(set(out['OriginalId']) | set(out['MatchedId'])):,}")
+    return out
+    
