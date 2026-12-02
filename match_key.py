@@ -72,4 +72,3 @@ def make_key(display):
 def match_key(display):
     """Key only (None when the name is not matched)."""
     return make_key(display)[0]
-    
