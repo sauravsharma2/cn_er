@@ -1,4 +1,5 @@
-"""Matching workbook: Entries, Propositions, Unique_Matches, Multiple_Matches, NoMatch."""
+"""Matching workbook: Entries, Propositions, Unique_Matches, Multiple_Matches,
+Original_vs_Original, NoMatch."""
 import logging
 import math
 import re
@@ -11,51 +12,45 @@ from utils import config
 log = logging.getLogger(__name__)
 
 # one block per side; the matched side repeats it with a "matched_" prefix
-BLOCK = [
-    "id", "name", "nativename", "simplified_chinese_name", "pinyin_name",
-    "raw_address", "raw_pccity", "raw_postcode",
-    "company_street_address", "company_district", "company_city",
-    "company_state", "company_postcode",
-]
+BLOCK = ["id", "name", "nativename", "simplified_chinese_name", "pinyin_name"]
+PAIR_EXTRA = ["score", "char_difference", "NrLinks1", "NrLinks2"]
 
 # enriched frame column -> block column
-_SOURCE = {
-    "id": "id", "name": "name", "native_name": "nativename",
-    "simplified_chinese_name": "simplified_chinese_name", "pinyin_name": "pinyin_name",
-    "address": "raw_address", "pccity": "raw_pccity", "postcode": "raw_postcode",
-    "street_address": "company_street_address", "county": "company_district",
-    "city": "company_city", "province": "company_state",
-    "postcode_enriched": "company_postcode",
-}
+_SOURCE = {"id": "id", "name": "name", "native_name": "nativename",
+           "simplified_chinese_name": "simplified_chinese_name", "pinyin_name": "pinyin_name",
+           "nrlinks": "nrlinks"}
 
 # openpyxl rejects control characters
 _ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def to_block(enriched: pd.DataFrame) -> pd.DataFrame:
-    """Enriched frame -> the agreed column block, one row per id."""
+    """Enriched frame -> block columns + nrlinks (kept for the pair sheets), one row per id."""
     out = enriched.rename(columns=_SOURCE)
-    for c in BLOCK:
+    for c in BLOCK + ["nrlinks"]:
         if c not in out.columns:
             out[c] = pd.NA
-    return out[BLOCK].drop_duplicates(subset=["id"]).reset_index(drop=True)
+    return out[BLOCK + ["nrlinks"]].drop_duplicates(subset=["id"]).reset_index(drop=True)
 
 
-def _pair_sheet(pairs: pd.DataFrame, block: pd.DataFrame) -> pd.DataFrame:
-    left = block.rename(columns={"id": "OriginalId"})
-    right = block.add_prefix("matched_").rename(columns={"matched_id": "MatchedId"})
+def pair_sheet(pairs: pd.DataFrame, block: pd.DataFrame) -> pd.DataFrame:
+    """OriginalId / MatchedId / score / char_difference -> full pair sheet."""
+    left = block.rename(columns={"id": "OriginalId", "nrlinks": "NrLinks1"})
+    right = (block.add_prefix("matched_")
+                  .rename(columns={"matched_id": "MatchedId", "matched_nrlinks": "NrLinks2"}))
     out = (pairs.merge(left, on="OriginalId", how="left")
                 .merge(right, on="MatchedId", how="left"))
     out = out.rename(columns={"OriginalId": "id", "MatchedId": "matched_id"})
-    cols = BLOCK + ["matched_" + c for c in BLOCK]
+    cols = BLOCK + ["matched_" + c for c in BLOCK] + PAIR_EXTRA
     return out[cols].sort_values(["id", "matched_id"], kind="stable").reset_index(drop=True)
 
 
-def build_sheets(entries_block, pool_block, pairs, nomatch_reason):
+def build_sheets(entries_block, pool_block, pairs, orig_pairs, nomatch_reason):
     """
     entries_block  : block for every entry
     pool_block     : block for every matched pool id
-    pairs          : OriginalId / MatchedId after the ex-id dedupe
+    pairs          : pool pairs (exact + fuzzy) after the ex-id dedupe
+    orig_pairs     : entry vs entry pairs
     nomatch_reason : {entry id: reason} for the NoMatch sheet
     """
     both = pd.concat([entries_block, pool_block], ignore_index=True).drop_duplicates(subset=["id"])
@@ -64,23 +59,30 @@ def build_sheets(entries_block, pool_block, pairs, nomatch_reason):
     unique_ids = set(counts[counts == 1].index)
     multi_ids = set(counts[counts >= 2].index)
 
-    propositions = _pair_sheet(pairs, both)
+    propositions = pair_sheet(pairs, both)
     unique = propositions[propositions["id"].isin(unique_ids)].reset_index(drop=True)
     multiple = propositions[propositions["id"].isin(multi_ids)].reset_index(drop=True)
+    originals = pair_sheet(orig_pairs, entries_block)
 
-    nomatch = entries_block[entries_block["id"].isin(set(nomatch_reason))].copy()
+    nomatch = entries_block[entries_block["id"].isin(set(nomatch_reason))][BLOCK].copy()
     nomatch["no_match_reason"] = nomatch["id"].map(nomatch_reason)
     nomatch = nomatch.sort_values("id").reset_index(drop=True)
 
-    log.info("[6] Propositions=%s | Unique_Matches=%s (%s ids) | Multiple_Matches=%s (%s ids) | "
-             "NoMatch=%s", f"{len(propositions):,}", f"{len(unique):,}", f"{len(unique_ids):,}",
-             f"{len(multiple):,}", f"{len(multi_ids):,}", f"{len(nomatch):,}")
+    def _ef(df):  # exact / fuzzy row counts
+        return f"exact {int((df['char_difference'] == 0).sum()):,}, fuzzy {int((df['char_difference'] > 0).sum()):,}"
+
+    log.info("[6] Propositions=%s (%s)", f"{len(propositions):,}", _ef(propositions))
+    log.info("[6] Unique_Matches=%s rows, %s ids (%s)", f"{len(unique):,}", f"{len(unique_ids):,}", _ef(unique))
+    log.info("[6] Multiple_Matches=%s rows, %s ids (%s)", f"{len(multiple):,}", f"{len(multi_ids):,}", _ef(multiple))
+    log.info("[6] Original_vs_Original=%s rows | NoMatch=%s (%s)", f"{len(originals):,}", f"{len(nomatch):,}",
+             ", ".join(f"{k} {v:,}" for k, v in nomatch["no_match_reason"].value_counts().items()))
 
     return {
-        "Entries": entries_block.sort_values("id").reset_index(drop=True),
+        "Entries": entries_block[BLOCK].sort_values("id").reset_index(drop=True),
         "Propositions": propositions,
         "Unique_Matches": unique,
         "Multiple_Matches": multiple,
+        "Original_vs_Original": originals,
         "NoMatch": nomatch,
     }
 
@@ -111,3 +113,4 @@ def write_workbook(sheets: dict, path) -> None:
                 part.to_excel(writer, sheet_name=sheet[:31], index=False, freeze_panes=(1, 0))
                 log.info("[7]   %s: %s rows", sheet, f"{len(part):,}")
     log.info("[7] Written in %.1fs", time.perf_counter() - t)
+                
