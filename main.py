@@ -1,19 +1,22 @@
-"""China direct entries - exact native-name matching against the CN pool.
+"""China direct entries - native-name matching against the CN pool.
 
 Steps
   1. Fetch entries (SQL or file) + encoding fix
   2. Build simplified_chinese_name and the match key for every entry
-  3. Scan the pool in batches; keep pairs whose keys are exactly equal
-  4. Ex-id dedupe (CN123 beats CN123!)
-  5. Fetch full rows for the matched pool ids; enrich entries + matched pool
-  6. Build sheets: Entries, Propositions, Unique_Matches, Multiple_Matches, NoMatch;
-     add LinkType + OwnershipLink to Unique_Matches and Multiple_Matches
+  3. Scan the pool in batches: exact match (all keys) + fuzzy match (Chinese keys,
+     same length, 1-2 different characters) in the same scan
+  4. Fuzzy kept only where no exact match; ex-id dedupe (CN123 beats CN123!);
+     Original vs Original on the entries left over
+  5. Fetch full rows for the matched pool ids; simplified + pinyin names
+  6. Build sheets: Entries, Propositions, Unique_Matches, Multiple_Matches,
+     Original_vs_Original, NoMatch; add LinkType + OwnershipLink to the pair sheets
   7. Write the workbook
 
 Usage (project root, venv active)
   python main.py                                     full run from SQL Server
   python main.py --limit 1000                        first 1000 entries
   python main.py --ids-file ids.txt                  selected entries via #TempIds
+  python main.py --skip-ownership                    no Links / UO_links fetch
   python main.py --input sample/entries.csv --pool-file sample/pool.csv    offline test
 """
 import argparse
@@ -24,11 +27,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.code.address_enrichment import enrich_addresses
 from src.code.get_cases import get_cases
-from src.code.match_key import display_name, key_kind, match_key
+from src.code.match_key import display_name, make_key
 from src.code.match_output import build_sheets, to_block, write_workbook
-from src.code.matcher import load_pool_rows, match_against_pool
+from src.code.matcher import load_pool_rows, match_against_pool, match_originals
 from src.code.ownership import apply_ownership
 from src.code.text_utils import to_pinyin
 from utils import config
@@ -48,18 +50,20 @@ def _args():
     return ap.parse_args()
 
 
-def _enrich(df: pd.DataFrame, label: str) -> pd.DataFrame:
-    """Names (simplified + pinyin) and address for one frame."""
+def _names(df: pd.DataFrame, label: str) -> pd.DataFrame:
+    """simplified_chinese_name + pinyin_name for one frame."""
     if df.empty:
-        return df
+        return df.assign(simplified_chinese_name=pd.Series(dtype=object),
+                         pinyin_name=pd.Series(dtype=object))
     t = time.perf_counter()
     df = df.copy()
-    df["simplified_chinese_name"] = df["native_name"].map(display_name)
-    log.info("[5] %s: pinyin for %s names", label, f"{df['simplified_chinese_name'].notna().sum():,}")
+    if "_display" in df.columns:
+        df["simplified_chinese_name"] = df["_display"]
+    else:
+        df["simplified_chinese_name"] = df["native_name"].map(display_name)
     df["pinyin_name"] = df["simplified_chinese_name"].map(to_pinyin)
-    log.info("[5] %s: address enrichment for %s rows", label, f"{len(df):,}")
-    df = enrich_addresses(df)
-    log.info("[5] %s enriched in %.1fs", label, time.perf_counter() - t)
+    log.info("[5] %s: simplified + pinyin for %s names (%.1fs)", label,
+             f"{df['simplified_chinese_name'].notna().sum():,}", time.perf_counter() - t)
     return df
 
 
@@ -86,39 +90,37 @@ def run(a) -> int:
     # ---- 2. match keys
     log.info("[2] Building match keys...")
     entries["_display"] = entries["native_name"].map(display_name)
-    entries["_key"] = entries["_display"].map(match_key)
-    kinds = entries["_key"].map(key_kind).value_counts()
-    log.info("[2] Match keys: chinese=%s | english=%s | blank (excluded)=%s",
-             f"{kinds.get('chinese', 0):,}", f"{kinds.get('english', 0):,}", f"{kinds.get('blank', 0):,}")
-    dup_keys = entries["_key"].dropna().duplicated(keep=False).sum()
-    if dup_keys:
-        log.info("[2] %s entries share their key with another entry (each is matched on its own)",
-                 f"{dup_keys:,}")
+    keys = entries["_display"].map(make_key)
+    entries["_key"] = keys.str[0]
+    entries["_kind"] = keys.str[1]
+    kinds = entries["_kind"].value_counts()
+    log.info("[2] Match keys: chinese=%s | english=%s | generic (skipped)=%s | blank (skipped)=%s",
+             *(f"{kinds.get(k, 0):,}" for k in ("chinese", "english", "generic", "blank")))
 
-    # ---- 3 + 4. pool scan, ex-id dedupe
+    # ---- 3 + 4. pool scan (exact + fuzzy), ex-id dedupe, original vs original
     log.info("[3] Scanning the pool in batches of %s...", f"{config.POOL_BATCH_SIZE:,}")
     pairs, pool_ids = match_against_pool(entries, pool_file=a.pool_file)
-    log.info("[4] Pairs after dedupe: %s | entries matched: %s | pool ids matched: %s",
-             f"{len(pairs):,}", f"{pairs['OriginalId'].nunique():,}", f"{len(pool_ids):,}")
+    matched = set(pairs["OriginalId"])
+    log.info("[4] Pool pairs after dedupe: %s | entries matched: %s | pool ids matched: %s",
+             f"{len(pairs):,}", f"{len(matched):,}", f"{len(pool_ids):,}")
+    orig_pairs = match_originals(entries, exclude=matched)
 
-    # ---- 5. enrichment
+    # ---- 5. names for entries + matched pool rows
     pool_rows = load_pool_rows(pool_ids, pool_file=a.pool_file)
     missing = set(pool_ids) - set(pool_rows["id"])
     if missing:
         log.warning("[5] %s matched pool ids not found on re-fetch; their columns will be blank",
                     f"{len(missing):,}")
-    entries_enriched = _enrich(entries.drop(columns=["_display", "_key"]), "Entries")
-    pool_enriched = _enrich(pool_rows, "Matched pool")
+    entries_named = _names(entries, "Entries")
+    pool_named = _names(pool_rows, "Matched pool")
 
-    # ---- 6. sheets
-    matched = set(pairs["OriginalId"])
+    # ---- 6. sheets + ownership
     reason = {}
-    for i, k in zip(entries["id"], entries["_key"]):
+    for i, kind in zip(entries["id"], entries["_kind"]):
         if i not in matched:
-            reason[i] = "blank_native_name" if pd.isna(k) else "no_match"
-    sheets = build_sheets(to_block(entries_enriched), to_block(pool_enriched), pairs, reason)
+            reason[i] = {"blank": "blank_native_name", "generic": "generic_name"}.get(kind, "no_match")
+    sheets = build_sheets(to_block(entries_named), to_block(pool_named), pairs, orig_pairs, reason)
 
-    # ---- 6b. ownership labels on Unique_Matches / Multiple_Matches (rows are not moved)
     if a.pool_file or a.skip_ownership:
         log.info("[6] Ownership skipped (%s): rows get 'No ownership data'",
                  "offline test" if a.pool_file else "--skip-ownership")
@@ -147,3 +149,4 @@ if __name__ == "__main__":
     except Exception:
         log.exception("[ERROR] run failed")
         sys.exit(1)
+      
