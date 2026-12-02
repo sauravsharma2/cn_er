@@ -2,8 +2,10 @@
 
 One scan of the pool does both passes:
     exact : pool key == entry key                         -> score 100, char_difference 0
-    fuzzy : Chinese keys only, same length, 1-2 different characters (see fuzzy.py)
-Fuzzy pairs are kept only for entries with no exact match. Everything else in a
+    fuzzy : Chinese keys only, same location + legal form, 1-2 different characters
+            in the core name (see fuzzy.py)
+Fuzzy pairs are kept only for entries with no exact match, and per entry only the
+highest score (fewest differences); ties are all kept. Everything else in a
 batch is discarded, so memory stays flat however large the pool is.
 """
 import logging
@@ -95,7 +97,11 @@ def match_against_pool(entries: pd.DataFrame, pool_file: str | None = None) -> t
     batch_size = getattr(config, "POOL_BATCH_SIZE", 2_500_000)
     batches = _file_batches(pool_file, batch_size) if pool_file else _sql_batches(batch_size)
 
-    exact, fuzz, total_rows, t_all = [], [], 0, time.perf_counter()
+    # fuzzy is kept best-only while scanning: per entry, only the candidates with the
+    # fewest differences (= highest score) survive; ties are all kept
+    exact, total_rows, t_all = [], 0, time.perf_counter()
+    has_exact = set()
+    best = {}                                   # oid -> [min_diff, {pid: score}]
     for batch_no, rows in batches:
         t = time.perf_counter()
         n_exact = n_fuzzy = 0
@@ -112,34 +118,39 @@ def match_against_pool(entries: pd.DataFrame, pool_file: str | None = None) -> t
             for oid in key_to_ids.get(key, ()):
                 if oid != pid:
                     exact.append((oid, pid, 100.0, 0))
+                    has_exact.add(oid)
                     n_exact += 1
-            if kind == "chinese" and len(key) in fuzzy.lengths:
+            if kind == "chinese" and fuzzy.lengths:
                 for other, diff in fuzzy.lookup(key):
                     sc = score(len(key), diff)
                     for oid in key_to_ids[other]:
-                        if oid != pid:
-                            fuzz.append((oid, pid, sc, diff))
-                            n_fuzzy += 1
+                        if oid == pid or oid in has_exact:
+                            continue
+                        cur = best.get(oid)
+                        if cur is None or diff < cur[0]:
+                            best[oid] = [diff, {pid: sc}]
+                        elif diff == cur[0]:
+                            cur[1][pid] = sc
+                        else:
+                            continue
+                        n_fuzzy += 1
         total_rows += len(rows)
-        log.info("[3] Pool batch %d: %s rows -> exact %s, fuzzy %s | running total exact %s, "
-                 "fuzzy %s, %s pool rows (%.1fs)", batch_no, f"{len(rows):,}", f"{n_exact:,}",
-                 f"{n_fuzzy:,}", f"{len(exact):,}", f"{len(fuzz):,}", f"{total_rows:,}",
-                 time.perf_counter() - t)
+        log.info("[3] Pool batch %d: %s rows -> exact %s, fuzzy (best so far) %s | running total "
+                 "exact %s, entries with fuzzy %s, %s pool rows (%.1fs)", batch_no, f"{len(rows):,}",
+                 f"{n_exact:,}", f"{n_fuzzy:,}", f"{len(exact):,}", f"{len(best):,}",
+                 f"{total_rows:,}", time.perf_counter() - t)
 
     log.info("[3] Pool scan done: %s rows in %.1f min", f"{total_rows:,}",
              (time.perf_counter() - t_all) / 60)
 
     ex = pd.DataFrame(exact, columns=PAIR_COLS).drop_duplicates(subset=["OriginalId", "MatchedId"])
-    fz = pd.DataFrame(fuzz, columns=PAIR_COLS)
-    # fuzzy only for entries without any exact match; keep the closest per pair
-    has_exact = set(ex["OriginalId"])
-    before = len(fz)
-    fz = fz[~fz["OriginalId"].isin(has_exact)]
-    fz = (fz.sort_values(["OriginalId", "MatchedId", "char_difference"], kind="stable")
-            .drop_duplicates(subset=["OriginalId", "MatchedId"]))
-    log.info("[4] Fuzzy pairs: %s found, %s dropped (entry already has an exact match), %s kept "
-             "for %s entries", f"{before:,}", f"{before - len(fz):,}", f"{len(fz):,}",
-             f"{fz['OriginalId'].nunique():,}")
+    # fuzzy only for entries without any exact match (an exact match can arrive in a
+    # later batch than the fuzzy one, so filter again here)
+    fz = pd.DataFrame([(oid, pid, sc, d) for oid, (d, cands) in best.items() if oid not in has_exact
+                       for pid, sc in cands.items()], columns=PAIR_COLS)
+    log.info("[4] Fuzzy (highest score only, ties kept): %s pairs for %s entries "
+             "(%s entries dropped: they have an exact match)", f"{len(fz):,}",
+             f"{fz['OriginalId'].nunique():,}", f"{sum(1 for o in best if o in has_exact):,}")
 
     df = dedupe_ex_ids(pd.concat([ex, fz], ignore_index=True))
     return df, sorted(df["MatchedId"].unique().tolist())
@@ -198,3 +209,4 @@ def match_originals(entries: pd.DataFrame, exclude: set) -> pd.DataFrame:
              f"{len(pool):,}", f"{len(out):,}",
              f"{len(set(out['OriginalId']) | set(out['MatchedId'])):,}")
     return out
+    
