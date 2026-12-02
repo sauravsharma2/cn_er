@@ -81,7 +81,8 @@ def match_against_pool(entries: pd.DataFrame, pool_file: str | None = None) -> t
     """
     keyed = entries.dropna(subset=["_key"])
     key_to_ids = keyed.groupby("_key")["id"].apply(list).to_dict()
-    chinese_keys = keyed.loc[keyed["_kind"] == "chinese", "_key"].unique()
+    chinese_keys = (keyed.loc[keyed["_kind"] == "chinese", "_key"].unique()
+                    if getattr(config, "FUZZY_ENABLED", True) else [])
 
     t = time.perf_counter()
     fuzzy = FuzzyIndex(chinese_keys,
@@ -197,4 +198,3 @@ def match_originals(entries: pd.DataFrame, exclude: set) -> pd.DataFrame:
              f"{len(pool):,}", f"{len(out):,}",
              f"{len(set(out['OriginalId']) | set(out['MatchedId'])):,}")
     return out
-    
