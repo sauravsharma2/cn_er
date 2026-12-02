@@ -113,4 +113,3 @@ def write_workbook(sheets: dict, path) -> None:
                 part.to_excel(writer, sheet_name=sheet[:31], index=False, freeze_panes=(1, 0))
                 log.info("[7]   %s: %s rows", sheet, f"{len(part):,}")
     log.info("[7] Written in %.1fs", time.perf_counter() - t)
-                
