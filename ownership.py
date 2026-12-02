@@ -1,6 +1,6 @@
 """Ownership labels for matched pairs (same logic as the US project).
 
-One DB trip for every id on the Unique_Matches / Multiple_Matches sheets:
+One DB trip for every id on the Unique_Matches / Multiple_Matches / Original_vs_Original sheets:
     Links    (Type = 1)  -> parents / children of each id
     UO_links             -> ultimate owner(s) of each id
 
@@ -123,7 +123,7 @@ def stamp(df: pd.DataFrame, own: dict, orig_col="id", match_col="matched_id") ->
     return out
 
 
-def apply_ownership(sheets: dict, names=("Unique_Matches", "Multiple_Matches"),
+def apply_ownership(sheets: dict, names=("Unique_Matches", "Multiple_Matches", "Original_vs_Original"),
                     ownership: dict | None = None) -> dict:
     """Fetch once for every id on the named sheets, then stamp each sheet.
     Pass `ownership` to skip the DB fetch (offline tests)."""
@@ -148,3 +148,4 @@ def apply_ownership(sheets: dict, names=("Unique_Matches", "Multiple_Matches"),
                 log.info("[6] %s ownership: direct=%s | %s", n, f"{df['LinkType'].notna().sum():,}",
                          " | ".join(f"{k}={v:,}" for k, v in df["OwnershipLink"].value_counts().items()))
     return sheets
+                        
