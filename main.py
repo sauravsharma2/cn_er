@@ -17,6 +17,7 @@ Usage (project root, venv active)
   python main.py --limit 1000                        first 1000 entries
   python main.py --ids-file ids.txt                  selected entries via #TempIds
   python main.py --skip-ownership                    no Links / UO_links fetch
+  python main.py --skip-fuzzy                        exact match only
   python main.py --input sample/entries.csv --pool-file sample/pool.csv    offline test
 """
 import argparse
@@ -47,6 +48,7 @@ def _args():
     ap.add_argument("--batch-size", type=int, help="pool rows per batch (default from config)")
     ap.add_argument("--output", help="output .xlsx path")
     ap.add_argument("--skip-ownership", action="store_true", help="don't fetch ownership links")
+    ap.add_argument("--skip-fuzzy", action="store_true", help="exact match only")
     return ap.parse_args()
 
 
@@ -73,6 +75,9 @@ def run(a) -> int:
         config.TEST_LIMIT = a.limit
     if a.batch_size:
         config.POOL_BATCH_SIZE = a.batch_size
+    if a.skip_fuzzy:
+        config.FUZZY_ENABLED = False
+        log.info("[0] --skip-fuzzy: exact match only")
 
     # ---- 1. entries
     log.info("[1] Fetching entries...")
@@ -149,4 +154,3 @@ if __name__ == "__main__":
     except Exception:
         log.exception("[ERROR] run failed")
         sys.exit(1)
-      
