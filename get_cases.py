@@ -1,4 +1,8 @@
-"""Builds the Entries frame from get_cases.sql (or a CSV/Excel for offline tests)."""
+"""Builds the Entries frame from get_cases.sql (or a CSV/Excel for offline tests).
+
+Columns used: id, name, native_name (nativename), and nrlinks when the query has it.
+No address columns: address logic was removed on 2 Dec 2026.
+"""
 import logging
 from pathlib import Path
 
@@ -10,8 +14,9 @@ from utils import config
 
 log = logging.getLogger(__name__)
 
-REQUIRED = ["id", "name", "native_name", "address", "pccity", "postcode"]
-TEXT_COLS = ["native_name", "address", "pccity"]     # may contain Chinese
+REQUIRED = ["id", "name", "native_name"]
+OPTIONAL = ["nrlinks"]                 # added by Saurav in the SQL; blank if missing
+TEXT_COLS = ["native_name"]            # may contain Chinese
 
 
 def _rename(df: pd.DataFrame) -> pd.DataFrame:
@@ -21,24 +26,26 @@ def _rename(df: pd.DataFrame) -> pd.DataFrame:
     missing = [c for c in REQUIRED if c not in df.columns]
     if missing:
         raise ValueError(f"Input is missing columns: {missing}")
-    return df[REQUIRED].copy()
+    for c in OPTIONAL:
+        if c not in df.columns:
+            df[c] = pd.NA
+    return df[REQUIRED + OPTIONAL].copy()
 
 
 def _fix_encoding(df: pd.DataFrame, from_sql: bool) -> pd.DataFrame:
     fn = decode_bytes if from_sql else fix_mojibake
-    flags = pd.Series("", index=df.index)
-    for c in TEXT_COLS:
-        res = df[c].map(fn)
-        df[c] = res.str[0]
-        f = res.str[1]
-        if c == "native_name":
-            flags = f
-        else:   # only surface problems from address/city
-            flags = flags.where(f != "unrecoverable", (flags + ";" + c + "_unrecoverable").str.lstrip(";"))
-    df["encoding_flag"] = flags.replace("", pd.NA)
+    res = df["native_name"].map(fn)
+    df["native_name"] = res.str[0]
+    df["encoding_flag"] = res.str[1].replace("", pd.NA)
     counts = df["encoding_flag"].value_counts()
     if not counts.empty:
         log.info("Encoding:\n%s", counts.to_string())
+    return df
+
+
+def clean_columns(df: pd.DataFrame) -> pd.DataFrame:
+    for c in ["id", "name"] + TEXT_COLS:
+        df[c] = df[c].astype("string").str.strip().replace({"": pd.NA})
     return df
 
 
@@ -56,8 +63,7 @@ def get_cases(input_file: str | None = None, ids=None) -> pd.DataFrame:
 
     df = _rename(df)
     df = _fix_encoding(df, from_sql)
-    for c in ["id", "name", "postcode"] + TEXT_COLS:
-        df[c] = df[c].astype("string").str.strip().replace({"": pd.NA})
+    df = clean_columns(df)
 
     if config.TEST_LIMIT:
         df = df.head(config.TEST_LIMIT)
